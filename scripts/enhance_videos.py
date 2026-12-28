@@ -22,7 +22,8 @@ import urllib.request
 
 PUBLIC_DIR = pathlib.Path(os.environ.get("PUBLIC_DIR", "public"))
 MANIFEST_PATH = pathlib.Path(os.environ.get("MANIFEST_PATH", "enhanced_manifest.json"))
-MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024  # 45 MB soft cap (GitHub limit is 100 MB)
+MAX_FILE_SIZE_BYTES = 38 * 1024 * 1024  # 38 MB soft cap per video
+MAX_PUBLIC_DIR_BYTES = 850 * 1024 * 1024  # 850 MB safety cap (GitHub Pages limit is 1 GB)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -167,9 +168,9 @@ def encode_enhanced(
         filters.append("deblock=filter=weak:block=4")
     filters.extend([
         "hqdn3d=1.2:1.2:3.0:3.0",
-        f"scale={scale_expr}:flags=lanczos+accurate_rnd",
-        "unsharp=5:5:0.7:5:5:0.0",
-        "eq=contrast=1.04:saturation=1.07:brightness=0.01",
+        f"scale={scale_expr}:flags=lanczos+accurate_rnd+full_chroma_int",
+        "unsharp=5:5:0.75:5:5:0.0",
+        "eq=contrast=1.04:saturation=1.08:brightness=0.01",
     ])
     vf = ",".join(filters)
 
@@ -181,13 +182,14 @@ def encode_enhanced(
         "-i", str(src),
         "-vf", vf,
         "-c:v", "libx264",
-        "-preset", "medium",
+        "-preset", "slow",
         "-profile:v", "high",
         "-level", "4.1",
         "-pix_fmt", "yuv420p",
         "-crf", str(crf),
         "-maxrate", maxrate,
         "-bufsize", bufsize,
+        "-x264-params", "aq-mode=3:deblock=-1,-1",
         "-r", "30",
         "-movflags", "+faststart",
     ]
@@ -255,10 +257,20 @@ def cmd_prepare() -> None:
 
     manifest = []
     errors = []
+    storage_cap_reached = False
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = pathlib.Path(tmp)
         for item in pending:
+            current_dir_bytes = sum(p.stat().st_size for p in PUBLIC_DIR.glob("*_hd.mp4"))
+            if current_dir_bytes >= MAX_PUBLIC_DIR_BYTES:
+                log(
+                    f"Reached safe GitHub Pages storage cap ({current_dir_bytes / (1024 * 1024):.1f}MB >= 850MB); "
+                    "remaining videos will auto-process nightly as posted videos are pruned"
+                )
+                storage_cap_reached = True
+                break
+
             row_number = item["rowNumber"]
             ma_bai = str(item["maBai"]).strip()
             orig_url = str(item["videoUrl"]).strip()
@@ -274,10 +286,10 @@ def cmd_prepare() -> None:
                 in_info = probe_video(raw_path)
                 log(f"{ma_bai} input: {in_info['width']}x{in_info['height']}, {in_info['duration']:.1f}s, audio={in_info['has_audio']}, {in_size_mb:.2f}MB")
 
-                encode_enhanced(raw_path, out_path, in_info, use_deblock, crf=19, maxrate="6M", bufsize="12M")
+                encode_enhanced(raw_path, out_path, in_info, use_deblock, crf=18, maxrate="6M", bufsize="12M")
                 if out_path.stat().st_size > MAX_FILE_SIZE_BYTES:
-                    log(f"{ma_bai} output > 45MB ({out_path.stat().st_size / (1024 * 1024):.1f}MB), re-encoding with CRF 23 / 4M...")
-                    encode_enhanced(raw_path, out_path, in_info, use_deblock, crf=23, maxrate="4M", bufsize="8M")
+                    log(f"{ma_bai} output > 38MB ({out_path.stat().st_size / (1024 * 1024):.1f}MB), re-encoding with CRF 20 / 4.5M...")
+                    encode_enhanced(raw_path, out_path, in_info, use_deblock, crf=20, maxrate="4.5M", bufsize="9M")
 
                 out_info = probe_video(out_path)
                 out_size_mb = out_path.stat().st_size / (1024 * 1024)
@@ -300,9 +312,14 @@ def cmd_prepare() -> None:
                 if raw_path.exists():
                     raw_path.unlink()
 
+    total_dir_mb = sum(p.stat().st_size for p in PUBLIC_DIR.glob("*_hd.mp4")) / (1024 * 1024)
+    total_files = len(list(PUBLIC_DIR.glob("*_hd.mp4")))
+    log(f"Public dir total: {total_files} files, {total_dir_mb:.1f}MB (cap=850MB)")
+
     MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     set_github_output("changed", "true" if changed else "false")
     set_github_output("enhanced_count", str(len(manifest)))
+    set_github_output("storage_cap_reached", "true" if storage_cap_reached else "false")
 
     if pending and not manifest and errors:
         raise RuntimeError(f"All {len(errors)} pending videos failed to enhance: {errors}")
