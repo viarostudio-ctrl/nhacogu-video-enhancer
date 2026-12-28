@@ -63,16 +63,17 @@ jobs:
 
       - name: Publish clean orphan gh-pages branch
         if: steps.prepare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          REMOTE_URL="$(git -C repo config --get remote.origin.url)"
           cd public
           git init -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "chore: update enhanced 1080p videos ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-          git remote add origin "$REMOTE_URL"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git push -f origin gh-pages
 
       - name: Verify live URLs and update Google Sheet
